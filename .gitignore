@@ -1,0 +1,28 @@
+# ===== 虚拟环境（体积大、可重建，绝不提交）=====
+.venv/
+venv/
+env/
+
+# ===== Python 缓存与编译产物 =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# ===== 原始数据（体积大 + 第三方许可，只写来源说明，不提交文件）=====
+data/raw/
+*.zip
+!requirements.zip
+
+# ===== 编辑器 / 系统 =====
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===== 日志与临时文件 =====
+*.log
+*.tmp
+~$*

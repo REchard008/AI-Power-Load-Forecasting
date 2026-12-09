@@ -1,0 +1,10 @@
+# ===== 本项目核心依赖 =====
+# 版本号对应实际安装并测试过的版本（Python 3.13.0 / Windows 11）
+pandas==3.1.1
+numpy==2.5.5
+scikit-learn==1.9.1
+matplotlib==3.11.2
+
+# ===== 交互式界面（阶段 3）=====
+streamlit==1.67.0
+plotly==7.2.0
