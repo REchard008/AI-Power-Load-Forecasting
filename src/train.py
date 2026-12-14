@@ -20,6 +20,7 @@ train.py —— 阶段 2（四）：主流程（训练 → 预测 → 评价 →
 
 from __future__ import annotations
 
+import argparse
 import time
 from pathlib import Path
 
@@ -32,6 +33,7 @@ except ImportError:  # 以模块方式从项目根目录导入时
 
 try:
     from features import TARGET, build_forecast_dataset, split_by_time
+    from io_utils import CHINA_HOMES, read_household
     from models import (
         build_linear_regression,
         build_persistence,
@@ -42,6 +44,7 @@ try:
     from evaluation import compute_metrics, print_metrics
 except ImportError:
     from src.features import TARGET, build_forecast_dataset, split_by_time
+    from src.io_utils import CHINA_HOMES, read_household
     from src.models import (
         build_linear_regression,
         build_persistence,
@@ -53,10 +56,7 @@ except ImportError:
 
 # ---------------------------------------------------------------- 路径设置
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-HOURLY_CSV = PROJECT_ROOT / "data" / "processed" / "hourly_load.csv"
 OUTPUT_DIR = PROJECT_ROOT / "outputs"
-METRICS_CSV = OUTPUT_DIR / "metrics.csv"
-PRED_CSV = OUTPUT_DIR / "predictions.csv"
 PRED_PNG = OUTPUT_DIR / "prediction.png"
 
 # 测试集占最后 20% 的时间段
@@ -64,12 +64,8 @@ TRAIN_RATIO = 0.8
 HORIZON = 1  # 提前 1 小时预测
 
 
-def load_hourly() -> pd.DataFrame:
-    if not HOURLY_CSV.exists():
-        raise FileNotFoundError(
-            f"找不到小时级数据：{HOURLY_CSV}\n请先运行 src/data_loader.py 生成。"
-        )
-    return pd.read_csv(HOURLY_CSV, index_col="datetime", parse_dates=True)
+def load_hourly(household="UCI") -> pd.DataFrame:
+    return read_household(household)
 
 
 def describe_dataset(ds, X_train, X_test) -> None:
@@ -77,7 +73,7 @@ def describe_dataset(ds, X_train, X_test) -> None:
     print("=" * 72)
     print("数据集信息")
     print("=" * 72)
-    print(f"预测目标          : {TARGET}（家庭总有功功率，单位 kW）")
+    print(f"预测目标          : {TARGET}（有功功率，单位 kW）")
     print(f"预测步长          : 提前 {ds.horizon} 小时")
     print(f"总样本数          : {len(ds.X):,} 条（已删除含缺失值的行）")
     print(f"特征数量          : {len(ds.feature_cols)} 个")
@@ -145,9 +141,10 @@ def plot_predictions(y_test: pd.Series, preds: dict, path: Path = PRED_PNG) -> N
     print(f"预测对比图已保存: {path}")
 
 
-def main() -> None:
-    print("正在读取小时级数据...")
-    df = load_hourly()
+def main(household="UCI") -> None:
+    print(f"数据来源：{household}，正在读取小时级数据...")
+    df = load_hourly(household)
+    output_dir = OUTPUT_DIR if household == "UCI" else OUTPUT_DIR / household
 
     print("正在构造特征...")
     # 这套特征组合来自 src/experiment.py 的验证集实验（详见 README「精度优化」一节）
@@ -191,9 +188,8 @@ def main() -> None:
     rf_key = next(k for k in results if "随机森林" in k)
     base_mae = results[base_key]["MAE_kw"]
     rf_mae = results[rf_key]["MAE_kw"]
-    improve = (base_mae - rf_mae) / base_mae * 100
-    print()
-    print(f"随机森林相对持久化基线：MAE {base_mae:.4f} → {rf_mae:.4f} kW，降低 {improve:.1f}%")
+    change = f"{(rf_mae / base_mae - 1):+.1%}" if base_mae else "基线误差为零，无法计算相对变化"
+    print(f"随机森林相对持久化基线的 MAE 变化 {change}（{base_mae:.4f} → {rf_mae:.4f} kW）")
 
     # 随机森林给出特征重要性，能解释"模型靠什么在预测"
     rf_model = models[3]
@@ -203,20 +199,21 @@ def main() -> None:
         print(f"  {name:<16} {v * 100:5.1f}%")
 
     # ---------------------------------------------------------------- 保存
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    frame.to_csv(METRICS_CSV, index=False, encoding="utf-8-sig")
-    print(f"\n指标表已保存: {METRICS_CSV}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    frame.to_csv(output_dir / "metrics.csv", index=False, encoding="utf-8-sig")
 
     out = pd.DataFrame({"真实值": y_test})
     for name, p in preds.items():
         out[name] = p
     out.index.name = "预测时刻"
-    out.to_csv(PRED_CSV, encoding="utf-8-sig")
-    print(f"预测结果已保存: {PRED_CSV}")
+    out.to_csv(output_dir / "predictions.csv", encoding="utf-8-sig")
+    print(f"指标表和预测结果已保存到 {output_dir}")
 
-    plot_predictions(y_test, preds)
+    plot_predictions(y_test, preds, output_dir / "prediction.png")
     print("\n阶段 2 完成。")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="在指定住户的历史记录上评估四个模型")
+    parser.add_argument("--household", choices=("UCI", *CHINA_HOMES), default="UCI")
+    main(parser.parse_args().household)

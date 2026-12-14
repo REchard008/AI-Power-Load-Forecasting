@@ -1,6 +1,35 @@
 # 数据来源说明
 
-## 本项目使用的数据集
+## 中国住宅智能电表样本
+
+Yan, Z., Xu, S., Guo, X., Yang, J., Liu, P. & Wen, H. (2026). *An electricity smart meter dataset of Chinese households: insights into prosumers*. Figshare, v1. [数据集与引用](https://doi.org/10.6084/m9.figshare.32813615.v1) · [DataCite 许可记录](https://api.datacite.org/dois/10.6084/m9.figshare.32813615.v1) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+
+原始数据覆盖 15 个匿名低压台区的 2,162 户居民。演示从 T002、T007 选取三户整点记录较完整、负荷水平不同的样本，均为 `label=0`，表示发布方未匹配到光伏安装记录。台区实际地理位置已匿名化。三户是教学样本，无法据此估计全国住户的平均负荷。
+
+| 编号 | 有效整点数 | 缺失整点数 | 全期平均净有功功率（kW） |
+|---|---:|---:|---:|
+| T002_U036 | 8,760 | 0 | 0.3201 |
+| T007_U021 | 8,759 | 1 | 1.2253 |
+| T007_U029 | 8,759 | 1 | 0.1583 |
+
+项目将 2025 年 6 月至 2026 年 5 月的原始月表转为 `processed/china_hourly.csv`。首列为北京时间 `datetime`，另外三列各对应一户的整点净有功功率（kW）。正值表示购电，负值表示反送电。读取时只取所选一户，并映射到 `active_power_kw`。法国 UCI 数据按分钟值计算小时平均值，两份数据的采样方式有差异。
+
+每张月表均含 96 个功率字段。三户只在 `P_HH_00` 采样。脚本逐日核对用户标签、有效点数及非整点字段，保留零值与缺测空格。原表用户列名为 `user_id`，对应数据说明中的 `household_id`。
+
+### 可选的原始数据复现步骤
+
+运行页面直接使用附带的 CSV。需要复现提取过程时，在项目根目录执行下列命令。也可从上述 Figshare 页面手动下载同名文件。
+
+```powershell
+New-Item -ItemType Directory -Force data\raw
+Invoke-WebRequest 'https://ndownloader.figshare.com/files/67448334' -OutFile 'data\raw\Chinese_Household_Smart_Meter_Dataset.zip'
+.\.venv\Scripts\python.exe -m pip install openpyxl==3.1.5
+.\.venv\Scripts\python.exe -X utf8 src\prepare_china.py
+```
+
+脚本校验 Figshare v1 原包 MD5 `3e4b40416552357d62cd06b77939375b`。完整压缩包约 336 MB，生成的文件只保留三户及其时间索引。
+
+## 法国 UCI 住宅数据
 
 **名称**：Individual Household Electric Power Consumption（单户家庭用电量）
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import io
 import re
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -28,6 +29,22 @@ try:  # 以包的方式导入（app.py、tests 用这种）
     from .features import SUB_METERING, TARGET
 except ImportError:  # 直接以脚本方式运行时
     from features import SUB_METERING, TARGET
+
+
+PROCESSED = Path(__file__).resolve().parents[1] / "data" / "processed"
+CHINA_CSV = PROCESSED / "china_hourly.csv"
+UCI_CSV = PROCESSED / "hourly_load.csv"
+CHINA_HOMES = ("T002_U036", "T007_U021", "T007_U029")
+
+
+def read_household(household: str) -> pd.DataFrame:
+    """每次只取一户。中国样本的其他住户不能作为预测特征。"""
+    if household == "UCI":
+        return pd.read_csv(UCI_CSV, index_col="datetime", parse_dates=True)
+    if household not in CHINA_HOMES:
+        raise ValueError("请选择内置的中国住户编号或 UCI。")
+    df = pd.read_csv(CHINA_CSV, usecols=["datetime", household], index_col="datetime", parse_dates=True)
+    return df.rename(columns={household: TARGET})
 
 
 # ======================================================================== 时间列

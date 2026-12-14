@@ -9,9 +9,9 @@
 
 ## 交互演示
 
-本项目使用 UCI 法国 Sceaux 一户住宅的用电记录，面向学习与实验。单户数据上的结果无法直接外推到区域电网或实际调度。
+页面默认使用中国住宅智能电表样本，可选择三户匿名住户，切换到法国 UCI 单户住宅，或上传个人 CSV。选择「中国住宅」后，在「匿名住户」下拉框切换编号，点击「运行评估」。每户单独建模，结果仅用于该户历史回测。
 
-![家庭用电负荷工作台](outputs/app_overview.png)
+![家庭用电负荷工作台](outputs/china_overview.png)
 
 仓库已附小时数据。在项目根目录安装依赖后执行下面的命令即可打开页面。[首次配置请看快速开始](#快速开始)。
 
@@ -23,7 +23,7 @@
 2. 在侧栏选择提前量、训练集占比与模型，点击「运行评估」。默认提前 1 小时，按时间取前 80% 训练，比较四个模型。改变输入后需重新运行，避免误读旧结果。
 3. 「模型评估」按 MAE 升序排列。曲线默认显示实测负荷和 MAE 最低的模型，点击图例切换其他曲线。导出的 CSV 包含全部选中模型，时间对应预测目标。勾选随机森林还可查看前 15 项特征的重要性。
 
-![模型评估和预测曲线](outputs/app_metrics.png)
+![模型评估和预测曲线](outputs/china_metrics.png)
 
 ### 上传自己的 CSV
 
@@ -37,7 +37,19 @@
 
 请核对页面提示的目标列。找不到常见列名时，程序选择第一个数值列。相同时间的重复值取平均，更密集的记录按小时取平均，缺失时段留空。每行仅有日均值的数据不适用。
 
-## 离线图表
+## 中国住宅实测结果
+
+三户都使用北京时间 2025-06-01 至 2026-05-31 的整点净有功功率。按时间前 80% 训练，后 20% 测试，预测下一小时。模型使用本户历史负荷与日历共 30 项特征。随机森林用 300 棵树。表中是各模型的平均绝对误差 MAE（kW），越低越好。
+
+| 匿名住户 | 测试数 | 持久化 | 昨日同刻 | 线性回归 | 随机森林 |
+|---|---:|---:|---:|---:|---:|
+| [T002_U036](outputs/T002_U036/metrics.csv) | 1,719 | **0.2642** | 0.2721 | 0.2784 | 0.2976 |
+| [T007_U021](outputs/T007_U021/metrics.csv) | 1,685 | **0.4531** | 0.5273 | 0.4829 | 0.4952 |
+| [T007_U029](outputs/T007_U029/metrics.csv) | 1,685 | 0.2531 | **0.2067** | 0.2138 | 0.2215 |
+
+按 MAE 排序，三户均由简单基线领先。按更重视大误差的 RMSE 排序，前两户由线性回归领先，第三户由随机森林领先。T002_U036 只有 18.3% 的测试时刻超过 MAPE 的 0.05 kW 门槛，解读百分比误差时请同时查看覆盖率。
+
+## 法国 UCI 离线图表
 
 ### 历史负荷曲线
 
@@ -58,7 +70,7 @@
 
 ---
 
-## 实测结果
+## 法国 UCI 实测结果
 
 以下数字全部来自 `src/train.py` 与 `src/experiment.py` 的真实运行
 （固定 `random_state=42`，结果可复现）：
@@ -95,7 +107,7 @@
 
 ---
 
-## 精度优化过程（验证集协议）
+## 法国 UCI 精度优化过程（验证集协议）
 
 为了让"精度"这件事经得起追问，本项目**没有**反复拿测试集试参数
 （那等于在考场上一边做题一边对答案）。采用的协议是：
@@ -142,6 +154,10 @@
 
 ## 数据来源
 
+中国电表样本由 Yan 等人（2026）发布，项目从中提取两个台区三户的整点读数。原始数据覆盖 2,162 户，台区位置匿名。中国样本与法国样本在采样方式、年份和可用特征上均有差异。[Figshare 数据集](https://doi.org/10.6084/m9.figshare.32813615.v1) · [样本筛选、许可与复现方法](data/README.md)
+
+### 法国住宅
+
 | 项目 | 说明 |
 |---|---|
 | 数据集 | Individual Household Electric Power Consumption |
@@ -175,16 +191,18 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -X utf8 -m streamlit run app.py
 ```
 
-浏览器打开终端显示的地址，通常为 `http://localhost:8501`。终端按 `Ctrl+C` 可停止服务。页面启动时直接读取 `data/processed/hourly_load.csv`，点击「运行评估」后才训练。
+浏览器打开终端显示的地址，通常为 `http://localhost:8501`。终端按 `Ctrl+C` 可停止服务。页面启动时默认读取 `data/processed/china_hourly.csv`，点击「运行评估」后才训练。
 
 ### 3. 复现实验和测试
 
-从分钟级数据重新清洗时，先按 [数据说明](data/README.md) 下载原始文件，再运行第一条命令。已附的小时数据可直接用于其余命令。
+从法国分钟级数据重新清洗时，先按 [数据说明](data/README.md) 下载原始文件，再运行第一条命令。已附的小时数据可直接用于其余命令。
 
 ```powershell
 # 可选，重新清洗原始数据
 .\.venv\Scripts\python.exe -X utf8 src\data_loader.py
-# 训练四个模型并保存结果
+# 中国住宅，编号可以换成 T007_U021 或 T007_U029，结果保存在 outputs/住户编号/ 下
+.\.venv\Scripts\python.exe -X utf8 src\train.py --household T002_U036
+# 法国 UCI，沿用原命令和输出目录
 .\.venv\Scripts\python.exe -X utf8 src\train.py
 # 可选，复现验证集选型实验
 .\.venv\Scripts\python.exe -X utf8 src\experiment.py
@@ -202,7 +220,7 @@ py -3.13 -m venv .venv
 | `predictions.csv` | 测试集逐小时真实值与预测值 |
 | `validation_results.csv` | 验证集上各配置的对比（优化过程记录） |
 | `final_test_results.csv` | 最终配置在测试集上的成绩 |
-| `app_overview.png` / `app_metrics.png` | 交互界面截图 |
+| `china_overview.png` / `china_metrics.png` | 交互界面截图 |
 
 ---
 
@@ -215,6 +233,7 @@ AI-Power-Load-Forecasting/
 ├─ src/
 │  ├─ charts.py           # 历史、预测、时段与特征图表
 │  ├─ dashboard.css       # 页面布局和窄屏样式
+│  ├─ prepare_china.py    # 从公开月表提取三户中国电表记录
 │  ├─ data_loader.py      # 数据读取、清洗、小时聚合、历史曲线
 │  ├─ io_utils.py         # CSV 时间列识别、上传解析、数据指纹（可独立测试）
 │  ├─ features.py         # 时间序列特征工程（重点：防泄漏）
@@ -240,7 +259,7 @@ AI-Power-Load-Forecasting/
 
 ---
 
-## 方法说明
+## 方法说明（以法国 UCI 为例）
 
 ### 1. 数据清洗
 
@@ -343,7 +362,9 @@ AI-Power-Load-Forecasting/
 
 ---
 
-## 局限性（重要）
+## 局限性
+
+下面的尖峰统计和分表对照来自法国 UCI 实验。
 
 1. **不是电网负荷数据**：单户家庭用电的规律与区域电网差异很大，
    项目结论不能外推到电力系统负荷预测场景。
@@ -356,7 +377,7 @@ AI-Power-Load-Forecasting/
 4. **只验证了 1 小时预测步长**：24 小时步长虽可在界面切换，但未做系统性验证。
 5. **依赖分表计量数据**：最好的结果需要厨房/洗衣房/热水器三个分表，
    如果只有总表数据，精度会下降到 R² ≈ 0.60 左右。
-6. **单一数据源**：仅一户住宅、一个国家、一段时间，泛化能力未验证。
+6. **样本范围有限**。三户中国住宅和一户法国住宅分别建模，跨地区、跨住户的泛化能力尚未验证。
 7. **MAPE 的局限**：负荷接近 0 时百分比误差会急剧放大。
    本项目在计算时忽略分母 ≤ 0.05 kW 的样本，并报告了参与计算的样本占比。
 8. **超参数只做了粗粒度搜索**：只比较了少量组合，未做网格搜索或贝叶斯优化，
@@ -383,6 +404,8 @@ AI-Power-Load-Forecasting/
 > 若修改了文件，按 Apache-2.0 要求需注明"已修改"。
 
 ## 引用
+
+> Yan, Z. et al. (2026). An electricity smart meter dataset of Chinese households: insights into prosumers. [Figshare v1](https://doi.org/10.6084/m9.figshare.32813615.v1)
 
 > Hebrail, G. & Berard, A. (2006). Individual Household Electric Power
 > Consumption [Dataset]. UCI Machine Learning Repository.

@@ -8,20 +8,20 @@ import streamlit as st
 from src import charts
 from src.evaluation import compute_metrics, metrics_to_frame
 from src.features import SUB_METERING, TARGET, build_forecast_dataset, split_by_time
-from src.io_utils import build_cache_key, standardize_uploaded_csv
+from src.io_utils import (CHINA_CSV, CHINA_HOMES, UCI_CSV, build_cache_key,
+                          read_household, standardize_uploaded_csv)
 from src.models import (build_linear_regression, build_persistence,
                         build_random_forest, build_seasonal_naive)
 
 ROOT = Path(__file__).resolve().parent
-HOURLY_CSV = ROOT / "data" / "processed" / "hourly_load.csv"
 MODELS = {"persistence": "持久化", "seasonal": "昨日同刻", "linear": "线性回归", "forest": "随机森林"}
 PAGES = ["历史负荷", "模型评估", "特征重要性", "方法与局限"]
 
 
-@st.cache_data(show_spinner=False, max_entries=2)
-def read_demo(modified_ns):
+@st.cache_data(show_spinner=False, max_entries=4)
+def read_demo(household, modified_ns):
     """将文件修改时间纳入缓存，重新清洗数据后自动读取新版。"""
-    return pd.read_csv(HOURLY_CSV, index_col="datetime", parse_dates=True)
+    return read_household(household)
 
 
 @st.cache_data(show_spinner=False, max_entries=3)
@@ -59,13 +59,17 @@ def sidebar():
     with st.sidebar:
         st.html('<div class="brand"><span class="logo"></span>预测工作台</div>')
         st.markdown("**数据来源**")
-        source = st.segmented_control("数据来源", ["内置数据", "上传 CSV"], default="内置数据",
-                                      required=True, width="stretch", label_visibility="collapsed")
+        source = st.selectbox("数据来源", ["中国住宅", "法国住宅 · UCI", "上传 CSV"],
+                              label_visibility="collapsed")
         uploaded = None
-        if source == "上传 CSV":
+        if source == "中国住宅":
+            source = st.selectbox("匿名住户", CHINA_HOMES, key="china_home")
+            st.caption(":material/electric_meter: 整点净有功功率 · 北京时间")
+        elif source == "上传 CSV":
             uploaded = st.file_uploader("选择 CSV", type="csv", label_visibility="collapsed")
         else:
-            st.caption(":material/database: UCI · 法国单户住宅")
+            source = "UCI"
+            st.caption(":material/database: Sceaux · 小时平均有功功率")
         st.divider()
         st.markdown("**预测参数**")
         horizon = st.slider("预测步长", 1, 24, 1, format="%d 小时",
@@ -86,16 +90,18 @@ def sidebar():
 
 
 def load_data(source, uploaded):
-    if source == "内置数据":
-        if not HOURLY_CSV.is_file():
-            st.error("缺少内置小时数据，请运行 src/data_loader.py 或上传 CSV。")
+    if source != "上传 CSV":
+        path = UCI_CSV if source == "UCI" else CHINA_CSV
+        if not path.is_file():
+            st.error(f"缺少内置数据 {path.name}，请从项目恢复该文件，或切换数据来源。")
             st.stop()
-        return read_demo(HOURLY_CSV.stat().st_mtime_ns), "UCI 家庭用电", ""
+        title = "法国住宅 · UCI" if source == "UCI" else f"中国住宅 · {source} · 整点净有功功率"
+        return read_demo(source, path.stat().st_mtime_ns), title, ""
     if uploaded is None:
         st.info("请在侧栏选择 UTF-8 编码的 CSV，至少包含 500 小时的有效负荷。")
         st.markdown("建议使用 `datetime` 时间列和 `active_power_kw` 有功功率列（kW）。也支持更密集的采样，系统会按小时取平均。")
-        if HOURLY_CSV.is_file():
-            sample = read_demo(HOURLY_CSV.stat().st_mtime_ns)[[TARGET]].head(720)
+        if UCI_CSV.is_file():
+            sample = read_demo("UCI", UCI_CSV.stat().st_mtime_ns)[[TARGET]].head(720)
             download(sample, "下载示例 CSV", "sample.csv")
         st.stop()
     df, note = read_upload(uploaded.getvalue())
@@ -149,12 +155,13 @@ def history(series):
     charts.patterns(series)
 
 
-def metrics(frame, scores, n_train, excluded, horizon):
+def metrics(frame, scores, n_train, excluded, horizon, source):
     best = min(scores, key=lambda name: scores[name]["MAE_kw"])
     with st.container(border=True, key="panel-scores"):
         with st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute"):
             st.markdown(f"**测试集表现**　·　提前 {horizon} 小时")
-            download(frame, "导出预测 CSV", "predictions.csv")
+            filename = f"predictions_{source}_{horizon}h.csv" if source in CHINA_HOMES else "predictions.csv"
+            download(frame, "导出预测 CSV", filename)
         st.caption(f"训练 {n_train:,} 条　·　测试 {len(frame):,} 条　·　目标时段 {frame.index[0]:%Y-%m-%d %H:%M} 至 {frame.index[-1]:%Y-%m-%d %H:%M}")
         if excluded:
             st.caption(f"为避免使用当时尚未观测到的负荷，已排除训练末尾 {excluded} 条记录。")
@@ -180,10 +187,15 @@ def metrics(frame, scores, n_train, excluded, horizon):
         charts.predictions(frame, period, best)
 
 
-def methods(horizon, has_sub, demo):
+def methods(horizon, has_sub, source):
     with st.container(border=True, key="panel-methods"):
         st.markdown("**数据与用途**")
-        if demo:
+        if source in CHINA_HOMES:
+            st.write(f"本次使用中国匿名住户 {source} 的电表记录。数据按北京时间整点采集，正值表示从电网购电，负值表示向电网反送电。")
+            st.write("三户样本均标记为普通用电用户，原数据未匹配到光伏安装记录。每次仅使用所选住户的历史数据，结果仅反映该户在测试时段的表现。")
+            st.markdown("数据来自 Yan 等人（2026）的[中国家庭智能电表数据集](https://doi.org/10.6084/m9.figshare.32813615.v1)，按 CC BY 4.0 署名，已提取三户整点记录。")
+            download(read_demo(source, CHINA_CSV.stat().st_mtime_ns), "下载该户小时记录", f"{source}.csv")
+        elif source == "UCI":
             st.write("内置数据来自 UCI 法国 Sceaux 一户住宅。结论仅适用于这份家庭用电样本。")
         else:
             st.write("本次分析使用上传的 CSV，请确认负荷列表示有功功率，单位为 kW。")
@@ -191,7 +203,7 @@ def methods(horizon, has_sub, demo):
         st.markdown(f"**提前 {horizon} 小时的滚动预测**")
         st.write(f"在每个时刻 t，利用截至 t 的实测数据，预测 t + {horizon} 小时的一个值。下一次预测会更新实测历史。连续 24 小时递推预测尚未验证。")
         st.write("持久化使用当前负荷，昨日同刻使用预测目标前 24 小时的负荷。提前 24 小时时两者相同。")
-        st.write("模型输入包括日历、历史负荷、变化量和滚动统计。" + ("已加入厨房、洗衣房和热水器与空调分表。" if has_sub else "当前仅使用总表和时间信息。"))
+        st.write("线性回归和随机森林使用日历、历史负荷、变化量和滚动统计。" + ("已加入厨房、洗衣房和热水器与空调分表。" if has_sub else "当前仅使用住户电表和时间信息。"))
         st.markdown("**如何读指标**")
         st.write("MAE 表示平均相差多少千瓦，RMSE 对大误差更敏感，二者越低越好。MAPE 只计入实测绝对值大于 0.05 kW 的样本。R² 越接近 1 越好，负值表示比直接使用测试集均值的误差更大。")
         st.caption("测试集用于比较已选模型。反复根据测试结果调参会影响评估可信度，正式选型请使用独立验证集。")
@@ -232,7 +244,7 @@ def main():
             history(df[TARGET])
     elif tabs[3].open:
         with tabs[3]:
-            methods(horizon, has_sub, upload is None)
+            methods(horizon, has_sub, source)
     else:
         with tabs[1] if tabs[1].open else tabs[2]:
             if tabs[2].open and "forest" not in selected:
@@ -243,7 +255,7 @@ def main():
             else:
                 frame, scores, importance, n_train, excluded = result
                 if tabs[1].open:
-                    metrics(frame, scores, n_train, excluded, horizon)
+                    metrics(frame, scores, n_train, excluded, horizon, source)
                 else:
                     with st.container(border=True, key="panel-importance"):
                         st.markdown("**随机森林特征重要性 · 前 15 项**")
