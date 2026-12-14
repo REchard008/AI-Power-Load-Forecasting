@@ -1,493 +1,254 @@
-r"""
-app.py —— 阶段 3：Streamlit 交互式可视化界面
-
-运行方式（在项目根目录下）：
-    .\.venv\Scripts\streamlit.exe run app.py
-
-浏览器会自动打开 http://localhost:8501
-
-界面能做什么：
-  1. 用内置示例数据，或上传自己的 CSV；
-  2. 调整预测步长、训练集比例、模型参数，实时重新训练；
-  3. 查看数据概览、历史曲线、预测曲线、指标对比、特征重要性。
-
-【重要】界面上会明确标注：
-  - 这是家庭用电数据，不是电网负荷；
-  - 这是学习原型，不是生产系统。
-"""
-
-from __future__ import annotations
-
-import sys
+r"""在项目根目录运行 .\.venv\Scripts\python.exe -m streamlit run app.py。"""
+from html import escape
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 
+from src import charts
+from src.evaluation import compute_metrics, metrics_to_frame
+from src.features import SUB_METERING, TARGET, build_forecast_dataset, split_by_time
+from src.io_utils import build_cache_key, standardize_uploaded_csv
+from src.models import (build_linear_regression, build_persistence,
+                        build_random_forest, build_seasonal_naive)
+
 ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT))
-
-from src.evaluation import compute_metrics  # noqa: E402
-from src.features import (  # noqa: E402
-    LAGS_EXTENDED,
-    ROLL_WINDOWS_EXTENDED,
-    SUB_METERING,
-    TARGET,
-    build_dataset,
-    split_by_time,
-)
-from src.models import (  # noqa: E402
-    build_linear_regression,
-    build_persistence,
-    build_random_forest,
-    build_seasonal_naive,
-    model_display_name,
-)
-from src.io_utils import build_cache_key, standardize_uploaded_csv  # noqa: E402
-
 HOURLY_CSV = ROOT / "data" / "processed" / "hourly_load.csv"
-
-# 模型代号 -> (中文名, 构造函数)
-MODEL_REGISTRY = {
-    "persistence": ("基线①持久化（下一小时≈当前）", lambda n: build_persistence()),
-    "seasonal": ("基线②季节朴素（≈昨天同一时刻）", lambda n: build_seasonal_naive()),
-    "linear": ("模型①线性回归", lambda n: build_linear_regression()),
-    "forest": ("模型②随机森林", lambda n: build_random_forest(n_estimators=n, min_samples_leaf=2)),
-}
-
-st.set_page_config(
-    page_title="家庭用电负荷预测",
-    page_icon="⚡",
-    layout="wide",
-)
+MODELS = {"persistence": "持久化", "seasonal": "昨日同刻", "linear": "线性回归", "forest": "随机森林"}
+PAGES = ["历史负荷", "模型评估", "特征重要性", "方法与局限"]
 
 
-# ==================================================================== 数据加载
-@st.cache_data(show_spinner=False)
-def load_demo_data() -> pd.DataFrame:
-    """读取 data_loader.py 生成的示例数据。"""
-    if not HOURLY_CSV.exists():
-        return pd.DataFrame()
+@st.cache_data(show_spinner=False, max_entries=2)
+def read_demo(modified_ns):
+    """将文件修改时间纳入缓存，重新清洗数据后自动读取新版。"""
     return pd.read_csv(HOURLY_CSV, index_col="datetime", parse_dates=True)
 
 
-@st.cache_data(show_spinner=False)
-def parse_uploaded_csv(raw_bytes: bytes) -> tuple[pd.DataFrame, str]:
-    """上传 CSV 的解析入口。
-
-    真正的解析逻辑在 src/io_utils.standardize_uploaded_csv()——
-    那里是纯 pandas 代码，可以脱离 Streamlit 单独测试；
-    这里只负责套一层 @st.cache_data，避免同一份文件重复解析。
-    """
-    return standardize_uploaded_csv(raw_bytes)
+@st.cache_data(show_spinner=False, max_entries=3)
+def read_upload(raw):
+    return standardize_uploaded_csv(raw)
 
 
-# ==================================================================== 训练流程
-@st.cache_resource(show_spinner=False)
-def run_training(
-    _df: pd.DataFrame,   # 下划线开头 = 不参与 Streamlit 哈希（数据指纹由 cache_key 负责）
-    cache_key: str,      # 数据指纹 + 全部训练参数 的 SHA256，见 src/io_utils.build_cache_key
-    horizon: int,
-    train_ratio: float,
-    model_keys: tuple,
-    n_estimators: int,
-    use_sub_metering: bool,
-) -> dict:
-    """构造特征 → 切分 → 训练选中的模型 → 返回全部结果。
-
-    【缓存键为什么必须包含数据指纹】
-    这个函数被 @st.cache_resource 缓存，只要「参数完全相同」就复用上次的模型。
-    但 _df 带下划线、不参与哈希，如果 cache_key 只写"行数 + 起止时间 + 均值"，
-    那么两份不同的数据集完全可能得到相同的键——例如把一部分点抬高、另一部分
-    压低，均值恰好不变。这时界面会拿旧模型去预测新数据，指标和曲线全部错位，
-    而且不会报任何错误（最危险的一类 bug）。
-
-    现在 cache_key = SHA256(数据内容与索引的哈希 + 步长 + 比例 + 模型 + 树数 + 分表开关)，
-    任何一个变化都会让键不同，从而强制重新训练。
-    """
-    extra = SUB_METERING if use_sub_metering else ()
-    ds = build_dataset(
-        _df,
-        target=TARGET,
-        horizon=horizon,
-        lags=LAGS_EXTENDED,
-        roll_windows=ROLL_WINDOWS_EXTENDED,
-        with_diff=True,
-        extra_series=extra,
-    )
-    X_train, X_test, y_train, y_test = split_by_time(ds, train_ratio=train_ratio)
-
-    models, preds, results = {}, {}, {}
+@st.cache_data(show_spinner=False, max_entries=6)
+def run_training(_df, cache_key, horizon, train_ratio, model_keys, n_estimators):
+    """cache_key 包含整份数据的指纹。只缓存预测和统计量，释放训练后的森林。"""
+    ds = build_forecast_dataset(_df, horizon)
+    x_train, x_test, y_train, y_test = split_by_time(ds, train_ratio)
+    actual = ds.at_target_time(y_test)
+    frame = actual.to_frame("实测负荷")
+    factories = {
+        "persistence": build_persistence,
+        "seasonal": lambda: build_seasonal_naive(horizon),
+        "linear": build_linear_regression,
+        "forest": lambda: build_random_forest(n_estimators=n_estimators, min_samples_leaf=2),
+    }
+    scores = {}
+    importance = None
     for key in model_keys:
-        display, factory = MODEL_REGISTRY[key]
-        model = factory(n_estimators)
-        model.fit(X_train, y_train)
-        pred = model.predict(X_test)
-        models[key] = model
-        preds[display] = pd.Series(pred, index=y_test.index)
-        results[display] = compute_metrics(y_test.to_numpy(), pred)
-
-    importances = None
-    if "forest" in models:
-        rf = models["forest"]
-        importances = pd.Series(rf.feature_importances_, index=ds.feature_cols).sort_values(ascending=False)
-
-    return {
-        "ds": ds,
-        "y_test": y_test,
-        "preds": preds,
-        "results": results,
-        "importances": importances,
-        "n_train": len(X_train),
-        "n_test": len(X_test),
-        "test_start": X_test.index.min(),
-        "test_end": X_test.index.max(),
-    }
+        name = MODELS[key]
+        model = factories[key]()
+        model.fit(x_train, y_train)
+        frame[name] = model.predict(x_test)
+        scores[name] = compute_metrics(actual, frame[name])
+        if key == "forest":
+            importance = pd.Series(model.feature_importances_, index=ds.feature_cols).sort_values(ascending=False)
+    return frame, scores, importance, len(x_train), len(ds.X) - len(x_train) - len(x_test)
 
 
-# ==================================================================== 页面组件
-def sidebar() -> dict:
-    st.sidebar.title("⚡ 负荷预测控制台")
-    st.sidebar.caption("基于机器学习的家庭用电负荷预测原型")
-
-    st.sidebar.subheader("1. 数据来源")
-    source = st.sidebar.radio(
-        "选择数据",
-        ["内置示例数据（UCI 家庭用电）", "上传我的 CSV"],
-        label_visibility="collapsed",
-    )
-    uploaded = None
-    if source == "上传我的 CSV":
-        uploaded = st.sidebar.file_uploader("选择一个 CSV 文件", type=["csv"])
-
-    st.sidebar.subheader("2. 预测设置")
-    horizon = st.sidebar.slider(
-        "预测步长（提前几小时）", min_value=1, max_value=24, value=1,
-        help=(
-            "1 = 预测下一小时。\n\n"
-            "本项目采用「单步滚动预测」：每一步都用**真实**历史观测值构造特征，"
-            "不是把预测值当成后续输入连续外推。"
-        ),
-    )
-    if horizon > 1:
-        st.sidebar.caption(
-            f"⚠️ 当前为「用 t 时刻的真实历史预测 t+{horizon} 小时」，"
-            "并非一次性输出未来连续曲线（详见「说明与局限」）。"
-        )
-    train_ratio = st.sidebar.slider(
-        "训练集占比", min_value=0.6, max_value=0.9, value=0.8, step=0.05,
-        help="按时间顺序取前 N% 训练、后 (1-N)% 测试，不会打乱",
-    )
-
-    st.sidebar.subheader("3. 模型选择")
-    model_keys = st.sidebar.multiselect(
-        "要对比的模型",
-        options=list(MODEL_REGISTRY.keys()),
-        default=["persistence", "linear", "forest"],
-        format_func=lambda k: MODEL_REGISTRY[k][0],
-    )
-    n_estimators = st.sidebar.slider(
-        "随机森林树的数量", min_value=50, max_value=500, value=300, step=50,
-        help="树越多越稳，但训练越慢",
-    )
-
-    return {
-        "source": source,
-        "uploaded": uploaded,
-        "horizon": horizon,
-        "train_ratio": train_ratio,
-        "model_keys": tuple(model_keys),
-        "n_estimators": n_estimators,
-    }
-
-
-def show_overview(df: pd.DataFrame, note: str = "") -> None:
-    st.subheader("数据概览")
-    if note:
-        st.caption(note)
-
-    s = df[TARGET]
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("记录数", f"{len(df):,} 小时")
-    c2.metric("时间跨度", f"{(df.index.max() - df.index.min()).days:,} 天")
-    c3.metric("目标列缺失", f"{s.isna().mean() * 100:.2f}%")
-    c4.metric("平均负荷", f"{s.mean():.2f} kW")
-
-    st.caption(
-        f"时间范围：{df.index.min():%Y-%m-%d %H:%M} → {df.index.max():%Y-%m-%d %H:%M}"
-        f"　|　目标字段：`{TARGET}`（单位 kW）"
-    )
-
-
-def plot_history(df: pd.DataFrame) -> None:
-    s = df[TARGET]
-    daily = s.resample("D").mean()
-
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(
-        x=daily.index, y=daily.values, mode="lines", name="日平均负荷",
-        line=dict(color="#1f77b4", width=1.2),
-        hovertemplate="%{x|%Y-%m-%d}<br>%{y:.3f} kW<extra></extra>",
-    ))
-    fig.update_layout(
-        height=380, margin=dict(l=10, r=10, t=30, b=10),
-        yaxis_title="功率 (kW)", xaxis_title="时间",
-        title="全时段日平均负荷",
-    )
-    st.plotly_chart(fig, width="stretch")
-
-    # 逐小时曲线（可缩放）
-    fig2 = go.Figure()
-    fig2.add_trace(go.Scatter(
-        x=s.index, y=s.values, mode="lines", name="逐小时负荷",
-        line=dict(color="#d62728", width=1),
-        hovertemplate="%{x|%Y-%m-%d %H:%M}<br>%{y:.3f} kW<extra></extra>",
-    ))
-    fig2.update_layout(
-        height=380, margin=dict(l=10, r=10, t=30, b=10),
-        yaxis_title="功率 (kW)", xaxis_title="时间（可拖动下方滑块缩放）",
-        title="逐小时负荷曲线",
-    )
-    fig2.update_xaxes(rangeslider_visible=True, rangeslider_thickness=0.06)
-    # 默认只看最后 30 天，避免 3 万多个点挤在一起
-    recent_start = s.index.max() - pd.Timedelta(days=30)
-    fig2.update_xaxes(range=[recent_start, s.index.max()])
-    st.plotly_chart(fig2, width="stretch")
-
-
-def plot_predictions(result: dict) -> None:
-    y_test = result["y_test"]
-    preds = result["preds"]
-
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(
-        x=y_test.index, y=y_test.values, mode="lines", name="真实值",
-        line=dict(color="#333333", width=1.0),
-    ))
-    colors = ["#1f77b4", "#2ca02c", "#ff7f0e", "#d62728"]
-    for (name, p), c in zip(preds.items(), colors):
-        fig.add_trace(go.Scatter(
-            x=p.index, y=p.values, mode="lines", name=name,
-            line=dict(color=c, width=1.0), opacity=0.85,
-        ))
-
-    fig.update_layout(
-        height=460, margin=dict(l=10, r=10, t=70, b=10),
-        yaxis_title="功率 (kW)", xaxis_title="时间（可拖动下方滑块缩放）",
-        # 标题靠左、图例靠右，避免两者重叠（之前标题压在图例上）
-        title=dict(text="测试集：真实值 vs 预测值", x=0.01, xanchor="left",
-                   y=0.98, yanchor="top"),
-        legend=dict(orientation="h", yanchor="bottom", y=1.0, x=1.0, xanchor="right"),
-    )
-    fig.update_xaxes(rangeslider_visible=True, rangeslider_thickness=0.06)
-    recent_start = y_test.index.max() - pd.Timedelta(days=14)
-    fig.update_xaxes(range=[recent_start, y_test.index.max()])
-    st.plotly_chart(fig, width="stretch")
-
-
-def show_metrics(result: dict) -> None:
-    rows = []
-    for name, m in result["results"].items():
-        rows.append({
-            "模型": name,
-            "MAE (kW)": round(m["MAE_kw"], 4),
-            "RMSE (kW)": round(m["RMSE_kw"], 4),
-            "MAPE (%)": round(m["MAPE_pct"], 2),
-            "R²": round(m["R2"], 4),
-        })
-    frame = pd.DataFrame(rows)
-
-    st.subheader("测试集指标对比")
-    st.dataframe(frame, width="stretch", hide_index=True)
-
-    # 卡片形式突出最好的模型
-    best = frame.loc[frame["MAE (kW)"].idxmin()]
-    c1, c2, c3 = st.columns(3)
-    c1.metric("最优模型", best["模型"].split("（")[0])
-    c2.metric("MAE", f"{best['MAE (kW)']:.3f} kW")
-    c3.metric("R²", f"{best['R²']:.3f}")
-
-    if "基线①持久化（下一小时≈当前）" in result["results"] and "forest" in MODEL_REGISTRY:
-        base = result["results"]["基线①持久化（下一小时≈当前）"]["MAE_kw"]
-        for name, m in result["results"].items():
-            if "随机森林" in name:
-                st.caption(
-                    f"随机森林相对持久化基线：MAE {base:.4f} → {m['MAE_kw']:.4f} kW，"
-                    f"降低 {(base - m['MAE_kw']) / base * 100:.1f}%"
-                )
-
-
-def plot_importance(result: dict) -> None:
-    imp = result["importances"]
-    if imp is None:
-        st.info("请在上方勾选「随机森林」才能查看特征重要性。")
-        return
-
-    top = imp.head(15)[::-1]
-    fig = go.Figure(go.Bar(
-        x=top.values * 100, y=top.index, orientation="h",
-        marker_color="#2a6fdb",
-        hovertemplate="%{y}: %{x:.2f}%<extra></extra>",
-    ))
-    fig.update_layout(
-        height=480, margin=dict(l=10, r=10, t=30, b=10),
-        xaxis_title="重要性 (%)", title="随机森林特征重要性（前 15 位）",
-    )
-    st.plotly_chart(fig, width="stretch")
-
-
-# ==================================================================== 主程序
-def main() -> None:
-    params = sidebar()
-
-    st.title("⚡ 家庭用电负荷预测系统")
-    st.warning(
-        "**数据说明**：本项目使用法国一户住宅的公开用电数据，"
-        "**不是**区域电网或省级电网负荷数据。"
-        "结果仅用于学习与流程验证，不代表任何生产系统的性能。"
-    )
-
-    # ---------------- 取数据 ----------------
-    note = ""
-    try:
-        if params["source"].startswith("内置"):
-            df = load_demo_data()
-            if df.empty:
-                st.error(
-                    "找不到 `data/processed/hourly_load.csv`。\n\n"
-                    "请先在项目根目录运行：\n\n"
-                    "```powershell\n.\\\\.venv\\\\Scripts\\\\python.exe src\\\\data_loader.py\n```"
-                )
-                st.stop()
-            note = "使用 `data/processed/hourly_load.csv`（由 data_loader.py 生成）"
+def sidebar():
+    with st.sidebar:
+        st.html('<div class="brand"><span class="logo"></span>预测工作台</div>')
+        st.markdown("**数据来源**")
+        source = st.segmented_control("数据来源", ["内置数据", "上传 CSV"], default="内置数据",
+                                      required=True, width="stretch", label_visibility="collapsed")
+        uploaded = None
+        if source == "上传 CSV":
+            uploaded = st.file_uploader("选择 CSV", type="csv", label_visibility="collapsed")
         else:
-            if params["uploaded"] is None:
-                st.info("请在左侧上传一个 CSV 文件，或切换到「内置示例数据」。")
-                st.stop()
-            df, note = parse_uploaded_csv(params["uploaded"].getvalue())
-    except Exception as exc:  # 把解析错误友好地告诉用户
-        st.error(f"数据读取失败：{exc}")
+            st.caption(":material/database: UCI · 法国单户住宅")
+        st.divider()
+        st.markdown("**预测参数**")
+        horizon = st.slider("预测步长", 1, 24, 1, format="%d 小时",
+                            help="每次用已观测到的历史，预测指定小时后的一个值。")
+        ratio = st.slider("训练集占比", 60, 90, 80, 5, format="%d%%",
+                          help="按时间先后划分，余下的样本用于测试。")
+        st.divider()
+        st.markdown("**对比模型**")
+        selected = tuple(k for k, name in MODELS.items() if st.checkbox(name, value=True, key=k))
+        trees = 300
+        if "forest" in selected:
+            trees = st.select_slider("随机森林树数", options=list(range(50, 501, 50)), value=300)
+        if not selected:
+            st.caption("请至少勾选一个模型。")
+        run = st.button("运行评估", icon=":material/play_arrow:", type="primary", width="stretch",
+                        disabled=not selected or (source == "上传 CSV" and uploaded is None))
+    return source, uploaded, horizon, ratio / 100, selected, trees, run
+
+
+def load_data(source, uploaded):
+    if source == "内置数据":
+        if not HOURLY_CSV.is_file():
+            st.error("缺少内置小时数据，请运行 src/data_loader.py 或上传 CSV。")
+            st.stop()
+        return read_demo(HOURLY_CSV.stat().st_mtime_ns), "UCI 家庭用电", ""
+    if uploaded is None:
+        st.info("请在侧栏选择 UTF-8 编码的 CSV，至少包含 500 小时的有效负荷。")
+        st.markdown("建议使用 `datetime` 时间列和 `active_power_kw` 有功功率列（kW）。也支持更密集的采样，系统会按小时取平均。")
+        if HOURLY_CSV.is_file():
+            sample = read_demo(HOURLY_CSV.stat().st_mtime_ns)[[TARGET]].head(720)
+            download(sample, "下载示例 CSV", "sample.csv")
         st.stop()
+    df, note = read_upload(uploaded.getvalue())
+    return df, uploaded.name, note
 
-    if not params["model_keys"]:
-        st.warning("请至少选择一个模型。")
+
+def download(frame, label, filename):
+    st.download_button(label, frame.to_csv().encode("utf-8-sig"), file_name=filename,
+                       mime="text/csv", icon=":material/download:", on_click="ignore")
+
+
+def overview(series, name):
+    start, end = series.index[[0, -1]]
+    st.html(f'<div class="meta"><span>{escape(name)}</span> {start:%Y-%m-%d %H:%M}　至　{end:%Y-%m-%d %H:%M}</div>')
+    peak = series.idxmax()
+    cards = [
+        ("小时记录", f"{len(series):,}", "条", f"有效记录 {series.count():,} 条", "M4 5h16v14H4z M4 10h16 M9 10v9 M4 14.5h16"),
+        ("平均负荷", f"{series.mean():.2f}", "kW", "全时段有效小时均值", "M2 12h5l3-8 4 16 3-8h5"),
+        ("峰值负荷", f"{series.max():.2f}", "kW", f"{peak:%Y-%m-%d %H:%M}", "M3 18l7-7 4 4 7-9 M14 6h7v7"),
+        ("负荷缺失率", f"{series.isna().mean()*100:.2f}", "%", f"缺失 {series.isna().sum():,} 小时", "M10 3a9 9 0 1 0 11 11H10z M14 3v7h7a8 8 0 0 0-7-7z"),
+    ]
+    markup = ""
+    for label, value, unit, detail, path in cards:
+        markup += f'''<div class="kpi"><div class="kpi-name">{label}
+          <i aria-hidden="true" style="--symbol:url('data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22black%22 stroke-width=%222%22 stroke-linejoin=%22round%22 stroke-linecap=%22round%22%3E%3Cpath d=%22{path}%22/%3E%3C/svg%3E')"></i></div>
+          <div class="reading">{value} <small>{unit}</small></div><div class="detail">{detail}</div></div>'''
+    st.html(f'<div class="kpis">{markup}</div>')
+
+
+def chart_header(title, key):
+    with st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute"):
+        st.markdown(f"**{title}**　(kW)")
+        return st.segmented_control("截至数据末尾的展示范围", ["24 小时", "7 天", "30 天", "全部"],
+                                    key=key, default="7 天", required=True, label_visibility="collapsed")
+
+
+def history(series):
+    with st.container(border=True, key="panel-history"):
+        period = chart_header("负荷变化趋势", "history_range")
+        data = charts.window(series, period)
+        label = "逐小时负荷"
+        daily = period == "全部" and not st.toggle("查看全时段逐小时记录")
+        if daily:
+            data = data.resample("D").mean()
+            label = "日平均负荷"
+        if data.count():
+            st.html(f'''<div class="legend"><span>{label}</span><span>区间均值 {data.mean():.2f} kW</span>
+                  <time>{data.index[0]:%Y-%m-%d} 至 {data.index[-1]:%Y-%m-%d}</time></div>''')
+        charts.history(data, daily)
+    st.html('<div class="section">全时段用电规律</div>')
+    charts.patterns(series)
+
+
+def metrics(frame, scores, n_train, excluded, horizon):
+    best = min(scores, key=lambda name: scores[name]["MAE_kw"])
+    with st.container(border=True, key="panel-scores"):
+        with st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute"):
+            st.markdown(f"**测试集表现**　·　提前 {horizon} 小时")
+            download(frame, "导出预测 CSV", "predictions.csv")
+        st.caption(f"训练 {n_train:,} 条　·　测试 {len(frame):,} 条　·　目标时段 {frame.index[0]:%Y-%m-%d %H:%M} 至 {frame.index[-1]:%Y-%m-%d %H:%M}")
+        if excluded:
+            st.caption(f"为避免使用当时尚未观测到的负荷，已排除训练末尾 {excluded} 条记录。")
+        order = sorted(scores, key=lambda name: scores[name]["MAE_kw"])
+        table = metrics_to_frame({k: scores[k] for k in order}).drop(columns="样本数")
+        st.html('<div class="scores">' + table.to_html(index=False, border=0, na_rep="—", formatters={
+            "MAE (kW)": "{:.4f}".format, "RMSE (kW)": "{:.4f}".format,
+            "MAPE (%)": "{:.2f}".format, "R²": "{:.4f}".format,
+        }) + '</div>')
+        note = f"{best}的平均绝对误差为 {scores[best]['MAE_kw']:.4f} kW"
+        if best != "持久化" and "持久化" in scores:
+            base = scores["持久化"]["MAE_kw"]
+            if base > scores[best]["MAE_kw"]:
+                note += f"，较持久化基线降低 {1 - scores[best]['MAE_kw'] / base:.1%}"
+        st.markdown(note + "。")
+        coverage = scores[best]["MAPE_样本占比"]
+        if coverage < 1:
+            st.caption(f"MAPE 仅使用实测绝对值大于 0.05 kW 的样本，覆盖率 {coverage:.1%}。无有效值时显示横线。")
+    with st.container(border=True, key="panel-prediction"):
+        period = chart_header("实测与预测", "test_range")
+        if len(scores) > 1:
+            st.caption("默认显示实测值和 MAE 最低的模型。点击图例可显示或隐藏其他曲线。")
+        charts.predictions(frame, period, best)
+
+
+def methods(horizon, has_sub, demo):
+    with st.container(border=True, key="panel-methods"):
+        st.markdown("**数据与用途**")
+        if demo:
+            st.write("内置数据来自 UCI 法国 Sceaux 一户住宅。结论仅适用于这份家庭用电样本。")
+        else:
+            st.write("本次分析使用上传的 CSV，请确认负荷列表示有功功率，单位为 kW。")
+        st.write("本项目用于教学与流程验证，应用到区域电网或实际调度需要独立验证。缺失小时保留为空，训练时移除特征或目标缺失的样本。")
+        st.markdown(f"**提前 {horizon} 小时的滚动预测**")
+        st.write(f"在每个时刻 t，利用截至 t 的实测数据，预测 t + {horizon} 小时的一个值。下一次预测会更新实测历史。连续 24 小时递推预测尚未验证。")
+        st.write("持久化使用当前负荷，昨日同刻使用预测目标前 24 小时的负荷。提前 24 小时时两者相同。")
+        st.write("模型输入包括日历、历史负荷、变化量和滚动统计。" + ("已加入厨房、洗衣房和热水器与空调分表。" if has_sub else "当前仅使用总表和时间信息。"))
+        st.markdown("**如何读指标**")
+        st.write("MAE 表示平均相差多少千瓦，RMSE 对大误差更敏感，二者越低越好。MAPE 只计入实测绝对值大于 0.05 kW 的样本。R² 越接近 1 越好，负值表示比直接使用测试集均值的误差更大。")
+        st.caption("测试集用于比较已选模型。反复根据测试结果调参会影响评估可信度，正式选型请使用独立验证集。")
+
+
+def main():
+    st.set_page_config(page_title="家庭用电负荷预测", page_icon=":material/electric_bolt:", layout="wide")
+    st.html(ROOT / "src" / "dashboard.css")
+    source, upload, horizon, ratio, selected, trees, run = sidebar()
+    st.html('<div class="heading"><h1>家庭用电负荷预测</h1><span>学习与验证原型</span></div>')
+    try:
+        df, name, note = load_data(source, upload)
+    except (ValueError, OSError, pd.errors.ParserError) as exc:
+        st.error(f"读取数据失败，请检查文件。{exc}")
         st.stop()
-
-    show_overview(df, note)
-
-    # ---------------- 训练 ----------------
-    use_sub = all(c in df.columns for c in SUB_METERING)
-    if not use_sub:
-        st.caption("⚠️ 数据中缺少分表计量列，将使用「只有总表数据」的特征集（精度会略低）。")
-
-    # 缓存键 = 数据内容指纹 + 全部训练参数（任一变化都会重新训练）
-    cache_key = build_cache_key(
-        df,
-        horizon=params["horizon"],
-        train_ratio=params["train_ratio"],
-        model_keys=params["model_keys"],
-        n_estimators=params["n_estimators"],
-        use_sub_metering=use_sub,
-    )
-
-    with st.spinner("正在构造特征并训练模型（第一次通常需要 10～20 秒）..."):
-        result = run_training(
-            df,
-            cache_key,
-            params["horizon"],
-            params["train_ratio"],
-            params["model_keys"],
-            params["n_estimators"],
-            use_sub,
-        )
-
-    st.caption(
-        f"训练样本 {result['n_train']:,} 条　|　测试样本 {result['n_test']:,} 条　|　"
-        f"测试时段 {result['test_start']:%Y-%m-%d} → {result['test_end']:%Y-%m-%d}　|　"
-        f"预测步长 {params['horizon']} 小时"
-    )
-
-    # ---------------- 展示 ----------------
-    tab1, tab2, tab3, tab4 = st.tabs(["📈 历史数据", "🎯 模型评估", "🔍 特征重要性", "ℹ️ 说明与局限"])
-
-    with tab1:
-        plot_history(df)
-
-    with tab2:
-        show_metrics(result)
-        plot_predictions(result)
-
-        out = pd.DataFrame({"真实值": result["y_test"]})
-        for name, p in result["preds"].items():
-            out[name] = p
-        out.index.name = "预测时刻"
-        st.download_button(
-            "下载预测结果 CSV",
-            out.to_csv().encode("utf-8-sig"),
-            file_name="predictions.csv",
-            mime="text/csv",
-        )
-
-    with tab3:
-        plot_importance(result)
-
-    with tab4:
-        st.markdown(
-            """
-### 这个系统做了什么
-
-1. 读取**小时级**家庭用电负荷序列；
-2. 构造日历特征（小时/星期/月份）、滞后特征、滚动统计、变化量、
-   以及分表计量特征；
-3. 按时间顺序切分训练集与测试集（**绝不随机打乱**）；
-4. 用持久化基线、线性回归、随机森林进行预测并比较指标。
-
-### 预测方式的边界（很重要）
-
-本项目采用**单步滚动预测（one-step-ahead rolling evaluation）**：
-
-- 模型每次只预测「下一个时间点」，第 t 小时用**真实观测到**的历史值构造特征；
-- 评估时逐个时间点滑动，每个点都重新取用真实历史，**不存在误差累积**；
-- 这等价于"每小时更新一次的短期预测"，是负荷预测研究里常见的基准评估方式。
-
-它**不等于**"一次性输出未来 24 小时曲线"：
-
-| | 本项目现状 | 一次性多步预测 |
-|---|---|---|
-| 特征输入 | 真实历史观测值 | 前面几步的**预测值** |
-| 输出 | 单个时间点 | 未来 24 小时连续曲线 |
-| 误差 | 不累积 | 逐步累积，越往后越差 |
-| 典型用途 | 算法效果评估 | 日前调度计划（需专门训练与验证） |
-
-因此：
-
-- 把「预测步长」调到 24，得到的是"用 t 时刻真实历史预测 t+24 时刻"的
-  直接多步预测，**仍然不是**一条连续的 24 小时曲线；
-- 本项目**没有实现、也没有验证过**电网生产级的日前负荷预测；
-- 要真正做"未来 24 小时曲线"，需要递归外推或直接多输出建模，并单独评估
-  误差累积——这是我列在后续计划里的工作。
-
-### 关于精度的诚实说明
-
-- 相邻小时负荷的相关系数约 0.678，所以"下一小时≈当前小时"的 R² 理论上限只有约 0.356；
-- 随机森林能超过这个上限，是因为它利用了日周期、周周期和电器运行状态；
-- 剩余误差主要来自单户用电本身的随机性，**不是模型没调好**。
-
-### 已知局限
-
-| 局限 | 说明 |
-|---|---|
-| 不是电网数据 | 单户家庭，不能外推到区域电网负荷预测 |
-| 尖峰欠预测 | 真实高负荷时刻的预测值偏低，对电网是安全隐患 |
-| 单一数据源 | 仅一户、一个国家、一段时间 |
-| 评估方式有限 | 只做了单步滚动评估，未验证递推式的多步预测 |
-| 预测步长有限 | 主要验证了提前 1 小时 |
-
-**本项目是学习与验证性质的原型，不是生产系统。**
-            """
-        )
+    if df.empty or TARGET not in df or df[TARGET].count() == 0:
+        st.error("没有有效负荷记录，请检查数据文件。")
+        st.stop()
+    overview(df[TARGET], name)
+    has_sub = all(col in df for col in SUB_METERING)
+    if note:
+        st.caption(note + (" 使用三路分表。" if has_sub else " 仅使用总表。"))
+    key = build_cache_key(df, horizon=horizon, train_ratio=ratio, model_keys=selected,
+                          n_estimators=trees, use_sub_metering=has_sub)
+    if run:
+        st.session_state.page = PAGES[1]
+        st.session_state.pop("evaluation", None)
+        try:
+            with st.spinner("正在按时间划分样本并评估模型…", show_time=True):
+                result = run_training(df, key, horizon, ratio, selected, trees)
+                st.session_state.evaluation = (key, result)
+        except ValueError as exc:
+            st.error(f"无法完成评估。{exc}")
+    tabs = st.tabs(PAGES, key="page", on_change="rerun")
+    saved_key, result = st.session_state.get("evaluation", (None, None))
+    if tabs[0].open:
+        with tabs[0]:
+            history(df[TARGET])
+    elif tabs[3].open:
+        with tabs[3]:
+            methods(horizon, has_sub, upload is None)
+    else:
+        with tabs[1] if tabs[1].open else tabs[2]:
+            if tabs[2].open and "forest" not in selected:
+                st.info("勾选随机森林并运行评估，即可查看前 15 项特征的重要性。")
+            elif saved_key != key:
+                if not run:
+                    st.info("请在侧栏选择模型并点击「运行评估」，生成当前数据和参数对应的结果。")
+            else:
+                frame, scores, importance, n_train, excluded = result
+                if tabs[1].open:
+                    metrics(frame, scores, n_train, excluded, horizon)
+                else:
+                    with st.container(border=True, key="panel-importance"):
+                        st.markdown("**随机森林特征重要性 · 前 15 项**")
+                        st.caption("占比反映各特征在树节点上的不纯度下降贡献。lag_1 是当前小时负荷，lag_24 是 23 小时前的负荷。")
+                        charts.importance(importance)
 
 
 if __name__ == "__main__":

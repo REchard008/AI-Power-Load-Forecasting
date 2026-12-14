@@ -7,7 +7,7 @@ features.py —— 阶段 2（一）：时间序列特征工程
     站在第 t 小时，利用「已经发生」的信息，预测第 t+1 小时的负荷。
 
 命名约定（很重要，请先看懂这一点）：
-    lag_k 表示「预测目标时刻往前推 k 小时」的值。
+    lag_k 始终取 t-(k-1) 时刻的值。提前 1 小时时，等价于目标往前推 k 小时。
     因为预测目标是 t+1，所以：
         lag_1   = y(t)      当前小时的值（1 步前）
         lag_2   = y(t-1)    2 小时前
@@ -70,9 +70,14 @@ class Dataset:
     """打包特征矩阵、标签、列名和切分点，方便在流程里传递。"""
 
     X: pd.DataFrame          # 特征矩阵（索引 = 第 t 小时）
-    y: pd.Series             # 标签：第 t+1 小时的值
+    y: pd.Series             # 标签：第 t+horizon 小时的值，仍按 t 索引
     feature_cols: list       # 特征列名顺序（训练/预测必须一致）
     horizon: int             # 预测步长（小时）
+
+    def at_target_time(self, values: pd.Series) -> pd.Series:
+        """将观测时刻 t 改为图表、导出需要的目标时刻 t+horizon。"""
+        times = values.index + pd.Timedelta(hours=self.horizon)
+        return values.set_axis(times.rename("预测时刻"))
 
 
 def build_dataset(
@@ -98,6 +103,8 @@ def build_dataset(
     with_diff : 是否加入「变化量」特征（当前值减去过去某个时刻的值）
     extra_series : 额外加入哪些列的历史特征（传 SUB_METERING 得到分表计量特征）
     """
+    if horizon < 1:
+        raise ValueError("预测步长至少为 1 小时。")
     s = df[target].astype(float)
 
     # 索引必须是「连续不间断」的小时序列，否则 shift(k) 就不等于「k 小时前」。
@@ -169,6 +176,20 @@ def build_dataset(
     return Dataset(X=data[feature_cols], y=data["target"], feature_cols=feature_cols, horizon=horizon)
 
 
+def build_forecast_dataset(df: pd.DataFrame, horizon: int = 1) -> Dataset:
+    """命令行与界面共用特征配置，确保相同参数下能复现实验。"""
+    if not 1 <= horizon <= 24:
+        raise ValueError("预测步长应为 1 至 24 小时。")
+    # 补上目标时刻的昨日同刻，避免多小时预测仍固定使用 lag_24。
+    seasonal_lag = 25 - horizon
+    lags = LAGS_EXTENDED if seasonal_lag in LAGS_EXTENDED else (*LAGS_EXTENDED, seasonal_lag)
+    extra = SUB_METERING if all(col in df for col in SUB_METERING) else ()
+    return build_dataset(
+        df, horizon=horizon, lags=lags, roll_windows=ROLL_WINDOWS_EXTENDED,
+        with_diff=True, extra_series=extra,
+    )
+
+
 def split_by_time(
     ds: Dataset, train_ratio: float = 0.8
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]:
@@ -182,8 +203,15 @@ def split_by_time(
     用历史数据训练，预测之后发生的事情。
     """
     n = len(ds.X)
-    n_train = int(n * train_ratio)
+    split = int(n * train_ratio)
+    if split <= 0 or n - split < 2:
+        raise ValueError("有效样本不足，请提供更长的连续小时记录，或调低训练集占比。")
 
-    X_train, X_test = ds.X.iloc[:n_train], ds.X.iloc[n_train:]
-    y_train, y_test = ds.y.iloc[:n_train], ds.y.iloc[n_train:]
+    # 首次测试发生在 t，此时最多只能用到 t 的实测值。按时间而非行数处理缺口。
+    cutoff = ds.X.index[split] - pd.Timedelta(hours=ds.horizon)
+    n_train = ds.X.index.searchsorted(cutoff, side="right")
+    if n_train == 0:
+        raise ValueError("训练时段过短，请缩短预测步长或增加连续记录。")
+    X_train, X_test = ds.X.iloc[:n_train], ds.X.iloc[split:]
+    y_train, y_test = ds.y.iloc[:n_train], ds.y.iloc[split:]
     return X_train, X_test, y_train, y_test

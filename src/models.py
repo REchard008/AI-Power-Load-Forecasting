@@ -49,9 +49,11 @@ def build_persistence() -> LagBaseline:
     return LagBaseline(column="lag_1", name="基线①持久化（下一小时≈当前）")
 
 
-def build_seasonal_naive() -> LagBaseline:
-    """季节朴素基线：ŷ(t+1) = y(t-23)，即昨天同一时刻的值。"""
-    return LagBaseline(column="lag_24", name="基线②季节朴素（≈昨天同一时刻）")
+def build_seasonal_naive(horizon: int = 1) -> LagBaseline:
+    """目标前一天为 t+horizon-24，lag_1 对应当前时刻 t。"""
+    if not 1 <= horizon <= 24:
+        raise ValueError("昨日同刻基线支持提前 1 至 24 小时。")
+    return LagBaseline(column=f"lag_{25 - horizon}", name="基线②季节朴素（≈昨天同一时刻）")
 
 
 def build_linear_regression() -> LinearRegression:

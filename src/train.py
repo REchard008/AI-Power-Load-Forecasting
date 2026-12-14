@@ -31,14 +31,7 @@ except ImportError:  # 以模块方式从项目根目录导入时
     from src.plot_style import plt, setup_chinese_font
 
 try:
-    from features import (
-        LAGS_EXTENDED,
-        ROLL_WINDOWS_EXTENDED,
-        SUB_METERING,
-        TARGET,
-        build_dataset,
-        split_by_time,
-    )
+    from features import TARGET, build_forecast_dataset, split_by_time
     from models import (
         build_linear_regression,
         build_persistence,
@@ -48,14 +41,7 @@ try:
     )
     from evaluation import compute_metrics, print_metrics
 except ImportError:
-    from src.features import (
-        LAGS_EXTENDED,
-        ROLL_WINDOWS_EXTENDED,
-        SUB_METERING,
-        TARGET,
-        build_dataset,
-        split_by_time,
-    )
+    from src.features import TARGET, build_forecast_dataset, split_by_time
     from src.models import (
         build_linear_regression,
         build_persistence,
@@ -165,17 +151,10 @@ def main() -> None:
 
     print("正在构造特征...")
     # 这套特征组合来自 src/experiment.py 的验证集实验（详见 README「精度优化」一节）
-    ds = build_dataset(
-        df,
-        target=TARGET,
-        horizon=HORIZON,
-        lags=LAGS_EXTENDED,
-        roll_windows=ROLL_WINDOWS_EXTENDED,
-        with_diff=True,
-        extra_series=SUB_METERING,
-    )
+    ds = build_forecast_dataset(df, horizon=HORIZON)
     X_train, X_test, y_train, y_test = split_by_time(ds, train_ratio=TRAIN_RATIO)
     describe_dataset(ds, X_train, X_test)
+    y_test = ds.at_target_time(y_test)
 
     print("\n" + "=" * 72)
     print("模型训练与预测")
@@ -184,7 +163,7 @@ def main() -> None:
     # 随机森林用的是验证集上选出的参数（300 棵、叶节点至少 2 个样本）
     models = [
         build_persistence(),
-        build_seasonal_naive(),
+        build_seasonal_naive(HORIZON),
         build_linear_regression(),
         build_random_forest(n_estimators=300, min_samples_leaf=2),
     ]
@@ -200,7 +179,7 @@ def main() -> None:
 
         preds[name] = pd.Series(y_pred, index=y_test.index)
         results[name] = compute_metrics(y_test.to_numpy(), y_pred)
-        print(f"  ✓ {name:<34} 用时 {elapsed:6.2f} 秒")
+        print(f"  [OK] {name:<34} 用时 {elapsed:6.2f} 秒")
 
     print("\n" + "=" * 72)
     print("测试集评价结果（指标越小越好，R² 越大越好）")

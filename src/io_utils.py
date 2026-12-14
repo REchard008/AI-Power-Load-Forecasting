@@ -157,9 +157,14 @@ def standardize_uploaded_csv(raw_bytes: bytes) -> tuple[pd.DataFrame, str]:
             f"当前文件的列：{shown}"
         )
 
-    raw_time = df[time_col]
-    parsed_time = pd.to_datetime(raw_time, errors="coerce")
-    n_bad_time = int((raw_time.notna() & parsed_time.isna()).sum())
+    raw_time = df[time_col].astype("string")
+    time_parts = {_normalize_name(c): c for c in df.columns}
+    if _normalize_name(time_col) in ("date", "日期"):
+        clock = time_parts.get("time") or time_parts.get("时间")
+        if clock:
+            raw_time = raw_time + " " + df.pop(clock).astype("string")
+    parsed_time = pd.to_datetime(raw_time, errors="coerce", format="mixed")
+    n_bad_time = int(parsed_time.isna().sum())
     if parsed_time.notna().sum() == 0:
         raise ValueError(
             f"时间列「{time_col}」里没有任何可解析的时间。"
@@ -174,8 +179,6 @@ def standardize_uploaded_csv(raw_bytes: bytes) -> tuple[pd.DataFrame, str]:
     df = df.sort_index()
     duplicated = df.index.duplicated(keep="first")
     n_dup = int(duplicated.sum())
-    if n_dup:
-        df = df[~duplicated]
 
     # ---------- 3) 目标列 ----------
     numeric_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
@@ -201,24 +204,33 @@ def standardize_uploaded_csv(raw_bytes: bytes) -> tuple[pd.DataFrame, str]:
     for col in df.columns:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    diffs = pd.Series(df.index).diff().dropna()
-    if len(diffs) > 0 and diffs.median() < pd.Timedelta(hours=1):
+    df = df.replace([np.inf, -np.inf], np.nan)
+    if n_dup:
+        df = df.groupby(level=0).mean()
+    diffs = df.index.to_series().diff().dropna()
+    hour = pd.Timedelta(hours=1)
+    if not diffs.empty and diffs.median() > hour:
+        raise ValueError("采样过稀，请使用每小时至少采集一次的功率数据。")
+    if df.index.max() - df.index.min() > pd.Timedelta(days=365 * 100):
+        raise ValueError("时间跨度超过 100 年，请检查日期格式及异常年份。")
+    if (diffs % hour != pd.Timedelta(0)).any():
         df = df.resample("h").mean()
-        freq_note = "原始采样间隔小于 1 小时，已自动聚合为小时级"
+        freq_note = "已按自然小时取平均值"
     else:
-        freq_note = "按原采样频率使用（小时级或更粗）"
+        df = df.asfreq("h")
+        freq_note = "按小时对齐，缺失时段保留为空值"
 
     # 聚合后可能出现全空行（原始数据在该小时完全缺失），保留 NaN 由特征工程处理
-    if len(df) < MIN_ROWS:
+    valid_hours = int(df[TARGET].count())
+    if valid_hours < MIN_ROWS:
         raise ValueError(
-            f"数据量太少（规范化后仅 {len(df)} 行），"
-            f"至少需要 {MIN_ROWS} 行才能构造滞后特征并训练。"
+            f"有效负荷仅覆盖 {valid_hours} 小时，请提供至少 {MIN_ROWS} 小时的有效数据。"
         )
 
     note = (
         f"时间列 `{time_col}`；目标列 `{target_col}`；"
         f"输入 {n_input:,} 行，丢弃无效时间 {n_bad_time} 行，合并重复时间 {n_dup} 行；"
-        f"{freq_note}；可用 {len(df):,} 小时。"
+        f"{freq_note}；有效 {valid_hours:,} 小时。"
     )
     return df, note
 

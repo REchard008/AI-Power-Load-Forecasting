@@ -35,14 +35,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from src.evaluation import compute_metrics          # noqa: E402
-from src.features import TARGET, build_dataset, split_by_time  # noqa: E402
+from src.features import TARGET, build_dataset, build_forecast_dataset, split_by_time  # noqa: E402
 from src.io_utils import (  # noqa: E402
     build_cache_key,
     compute_data_fingerprint,
     detect_time_column,
     standardize_uploaded_csv,
 )
-from src.models import build_random_forest          # noqa: E402
+from src.models import build_random_forest, build_seasonal_naive  # noqa: E402
 
 
 def make_series(n: int = 600, seed: int = 0) -> pd.DataFrame:
@@ -68,7 +68,7 @@ def test_feature_target_alignment() -> None:
     assert np.isclose(row["lag_24"], s.loc[t - pd.Timedelta(hours=23)]), "lag_24 应等于 23 小时前（昨天同刻）"
     assert np.isclose(row["lag_168"], s.loc[t - pd.Timedelta(hours=167)]), "lag_168 应等于 167 小时前"
     assert np.isclose(ds.y.loc[t], s.loc[t + pd.Timedelta(hours=1)]), "标签应等于下一小时的值"
-    print("  ✓ 特征与标签时间对齐正确")
+    print("  [OK] 特征与标签时间对齐正确")
 
 
 def test_no_future_leakage() -> None:
@@ -102,7 +102,7 @@ def test_no_future_leakage() -> None:
     assert changed_times == [t_future - pd.Timedelta(hours=1)], (
         f"标签变化的位置不符合预期: {changed_times}"
     )
-    print("  ✓ 无未来信息泄漏（改动未来值，过去特征不变）")
+    print("  [OK] 无未来信息泄漏（改动未来值，过去特征不变）")
 
 
 def test_time_split_is_ordered() -> None:
@@ -113,7 +113,7 @@ def test_time_split_is_ordered() -> None:
     assert X_train.index.max() < X_test.index.min(), "训练集的时间必须早于测试集"
     assert len(set(X_train.index) & set(X_test.index)) == 0, "训练集与测试集不能有重叠时刻"
     assert len(X_train) + len(X_test) == len(ds.X), "切分后样本总数应保持不变"
-    print(f"  ✓ 按时间切分正确（训练 {len(X_train)} / 测试 {len(X_test)}，无重叠）")
+    print(f"  [OK] 按时间切分正确（训练 {len(X_train)} / 测试 {len(X_test)}，无重叠）")
 
 
 def test_missing_values_are_dropped_not_filled() -> None:
@@ -135,7 +135,7 @@ def test_missing_values_are_dropped_not_filled() -> None:
     after_gap = ds.X.index[ds.X.index > gap_end]
     if len(after_gap) > 0:
         assert after_gap.min() >= gap_end + pd.Timedelta(hours=168), "缺口后 168 小时内应被删除"
-    print(f"  ✓ 缺失值被删除而非插值（样本数 500 → {len(ds.X)}）")
+    print(f"  [OK] 缺失值被删除而非插值（样本数 500 → {len(ds.X)}）")
 
 
 def test_metrics_boundaries() -> None:
@@ -156,7 +156,7 @@ def test_metrics_boundaries() -> None:
     # 只预测平均值时，R² 应约等于 0
     m3 = compute_metrics(y, np.full_like(y, y.mean()))
     assert abs(m3["R2"]) < 1e-9, "只预测均值时 R² 应为 0"
-    print("  ✓ 指标计算边界正确")
+    print("  [OK] 指标计算边界正确")
 
 
 def make_csv(hours: int = 600, time_col: str = "datetime", load_col: str = "load") -> bytes:
@@ -195,7 +195,7 @@ def test_data_fingerprint_detects_same_mean_change() -> None:
 
     # 同样的数据必须得到同样的指纹（可复现）
     assert compute_data_fingerprint(df) == compute_data_fingerprint(df.copy())
-    print("  ✓ 数据指纹能区分「均值相同但内容不同」的数据")
+    print("  [OK] 数据指纹能区分「均值相同但内容不同」的数据")
 
 
 def test_cache_key_covers_data_and_all_params() -> None:
@@ -224,7 +224,7 @@ def test_cache_key_covers_data_and_all_params() -> None:
     changed_data = df.copy()
     changed_data.iloc[0, 0] += 0.5
     assert build_cache_key(changed_data, **base) != key0, "数据变化后缓存键没有变化！"
-    print("  ✓ 缓存键覆盖数据 + 5 个训练参数")
+    print("  [OK] 缓存键覆盖数据 + 5 个训练参数")
 
 
 def test_different_datasets_do_not_reuse_models() -> None:
@@ -253,7 +253,7 @@ def test_different_datasets_do_not_reuse_models() -> None:
         f"两份数据量级差 3 倍，预测结果却没有分开（比值 {ratio:.2f}），"
         "说明存在错误复用"
     )
-    print(f"  ✓ 不同数据集产生不同结果（B/A 预测均值比 {ratio:.2f}）")
+    print(f"  [OK] 不同数据集产生不同结果（B/A 预测均值比 {ratio:.2f}）")
 
 
 def test_csv_time_column_recognition() -> None:
@@ -265,7 +265,7 @@ def test_csv_time_column_recognition() -> None:
     assert df.index.is_monotonic_increasing, "时间索引应递增"
     assert int(df.index.duplicated().sum()) == 0, "不应残留重复时间"
     assert "时间列" in note
-    print("  ✓ CSV 时间列识别正常")
+    print("  [OK] CSV 时间列识别正常")
 
 
 def test_numeric_columns_not_treated_as_time() -> None:
@@ -294,7 +294,7 @@ def test_numeric_columns_not_treated_as_time() -> None:
     out, _ = standardize_uploaded_csv(good.to_csv(index=False).encode("utf-8"))
     assert isinstance(out.index, pd.DatetimeIndex)
     assert out.index[0] == idx[0], "选中的时间列不正确"
-    print("  ✓ 数值列不会被误判为时间列")
+    print("  [OK] 数值列不会被误判为时间列")
 
 
 def test_csv_invalid_inputs_raise_clear_errors() -> None:
@@ -322,7 +322,7 @@ def test_csv_invalid_inputs_raise_clear_errors() -> None:
         assert "数值列" in str(exc), f"错误提示不清晰: {exc}"
     else:
         raise AssertionError("没有数值列时应报错")
-    print("  ✓ 无效输入给出清晰错误")
+    print("  [OK] 无效输入给出清晰错误")
 
 
 def test_detect_time_column_prefers_name() -> None:
@@ -336,7 +336,32 @@ def test_detect_time_column_prefers_name() -> None:
     })
     chosen = detect_time_column(df)
     assert chosen == "date", f"应优先选中 date，实际选了 {chosen}"
-    print("  ✓ 时间列按列名优先识别")
+    print("  [OK] 时间列按列名优先识别")
+
+
+def test_target_time_and_seasonal_baseline() -> None:
+    df = make_series(800)
+    for horizon in (1, 6, 24):
+        ds = build_forecast_dataset(df, horizon)
+        _, x_test, y_train, y_test = split_by_time(ds)
+        assert ds.at_target_time(y_train).index.max() <= x_test.index.min()
+        actual = ds.at_target_time(y_test)
+        assert np.allclose(actual, df.loc[actual.index, TARGET])
+        previous_day = df.loc[actual.index - pd.Timedelta(days=1), TARGET]
+        assert np.allclose(build_seasonal_naive(horizon).predict(x_test), previous_day)
+    print("  [OK] 提前 1、6、24 小时的目标时刻、训练边界和昨日同刻基线正确")
+
+
+def test_csv_hourly_gaps_and_duplicates() -> None:
+    df = make_series().drop(index=pd.Timestamp("2020-01-02 08:00"))
+    duplicate = df.iloc[:1] + 2
+    raw = pd.concat([df, duplicate]).rename_axis("datetime").to_csv().encode()
+    hourly, _ = standardize_uploaded_csv(raw)
+    assert len(hourly) == 600
+    assert pd.isna(hourly.loc["2020-01-02 08:00", TARGET])
+    assert np.isclose(hourly.iloc[0, 0], df.iloc[0, 0] + 1)
+    assert not build_forecast_dataset(hourly).X.empty
+    print("  [OK] CSV 重复时间取均值，缺失小时留空")
 
 
 def main() -> None:
@@ -356,6 +381,8 @@ def main() -> None:
         test_numeric_columns_not_treated_as_time,
         test_csv_invalid_inputs_raise_clear_errors,
         test_detect_time_column_prefers_name,
+        test_target_time_and_seasonal_baseline,
+        test_csv_hourly_gaps_and_duplicates,
     ]
     for fn in tests:
         fn()

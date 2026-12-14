@@ -182,7 +182,7 @@ def main() -> None:
             "验证集R²": round(m["R2"], 4),
             "耗时秒": round(elapsed, 2),
         })
-        print(f"  ✓ {cfg['名称']:<40} MAE={m['MAE_kw']:.4f}  R²={m['R2']:.4f}  ({elapsed:.1f}s)")
+        print(f"  [OK] {cfg['名称']:<40} MAE={m['MAE_kw']:.4f}  R²={m['R2']:.4f}  ({elapsed:.1f}s)")
 
     # 持久化基线（用扩展特征里的一行算，作为"及格线"）
     ds_ref = build_dataset(df, target=TARGET, lags=LAGS_EXTENDED,

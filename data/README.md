@@ -91,4 +91,4 @@ data/raw/household_power_consumption.txt
 `.gitignore` 中已排除 `data/raw/` 和 `*.zip`，防止误提交。
 
 `data/processed/hourly_load.csv`（约 3.7 MB）是由原始数据**确定性生成**的中间结果，
-体积可控，是否提交可在发布前再决定。
+已随仓库提供，供页面演示与训练使用。
